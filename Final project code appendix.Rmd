@@ -1,0 +1,405 @@
+---
+title: 'Appendix: Wildfires and Water Quality in California'
+output:
+  word_document: default
+  pdf_document: default
+---
+
+### Wildfires
+```{r wildfire, message = FALSE}
+## Read in fire data 
+library(readr) 
+fire_data <- read_csv('mapdataall.csv')
+head(fire_data)
+```
+
+```{r wildfires filter, message = FALSE}
+library(dplyr)
+library(sf)
+fire_data_sf <- fire_data %>% 
+   st_as_sf(coords = c("incident_longitude", "incident_latitude")) %>%
+   st_set_crs(4326) %>% 
+   filter(incident_acres_burned >= 5000) # Only fires that burned 5000+ acres
+```
+
+```{r California map}
+## Read in map of California
+library(tigris)
+library(ggplot2)
+
+# Load the county boundaries for California 
+counties <- counties(state = "CA") 
+
+# Resting out to make sure tigris is working 
+ggplot() + geom_sf(data = counties) + theme_bw()
+```
+ 
+```{r Wildfire datapoint}
+## Creating a bunch of different geographical plots
+library(dplyr)
+library(magrittr)
+
+# Embed wildfire data point on the map
+ggplot() + 
+   geom_sf(data = counties, fill = NA, color = "black") + 
+   geom_sf(data = fire_data_sf, aes(color = incident_acres_burned), size = 2) + 
+   scale_color_viridis_c(option = "magma", direction = -1) + 
+   theme_minimal() + 
+   labs(color = "Acres Burned") + 
+   coord_sf(xlim = c(-125, -114), ylim = c(32, 43))  # california 
+```
+```{r sum of acres burned}
+# Set the CRS of the fire_data to match the CRS of the counties
+fire_data_sf <- fire_data %>% 
+   filter(incident_acres_burned >= 5000) %>%
+   st_as_sf(coords = c("incident_longitude", "incident_latitude")) %>%
+   st_set_crs(st_crs(counties))
+
+# Add up all the acres burned in one county
+counties <- counties %>% 
+   st_join(fire_data_sf) %>% # Match the fire_data fires to their specific counties 
+   group_by(COUNTYFP) %>%
+   summarise(sum_fire = sum(incident_acres_burned, na.rm = T)) 
+  
+ggplot(counties)+ 
+   geom_sf(aes(fill = sum_fire))+ 
+   scale_fill_viridis_c(option = "magma", direction = -1)+ 
+   theme_minimal()+ 
+   labs(fill = "sum of acres burned")
+```
+
+```{r sum of relative acres burned}
+# Calculate the areas of all counties 
+county_areas <- st_area(counties) 
+
+# Convert the areas to acres 
+acres <- county_areas / 4046.86
+
+# Create a new dataframe with county names and their corresponding areas 
+county_areas_df <- data.frame(COUNTYFP = counties$COUNTYFP, Acres = acres) 
+  
+# Calculate the areas of all counties 
+county_areas_df <- county_areas_df %>% mutate(Acres = as.numeric(Acres)) 
+counties %<>% 
+   left_join(county_areas_df, by = c("COUNTYFP" = "COUNTYFP")) 
+
+# Calculate the proportion of acres burned to total acres in each county.   
+counties_fire <- counties %>% 
+   group_by(COUNTYFP) %>% 
+   summarise(sum_acres = sum(sum_fire) / sum(Acres))
+
+ggplot(counties_fire) +
+  geom_sf(data = counties) +
+  geom_sf(aes(fill = sum_acres)) +
+  scale_fill_viridis_c(option = "magma", direction = -1) +
+  labs(fill = "Sum of acres burned / \n acres of the county") +
+  theme_bw()
+```
+
+### 2. Water quality data
+```{r water quality}
+## Data preparation
+cd3_download <- read_csv("cd3-download.csv")
+water_quality <- select(cd3_download, 
+                        Latitude, 
+                        Longitude, 
+                        SampleDate, 
+                        AnalyteName, 
+                        FractionName,
+                        UnitName,
+                        Result)
+water_quality <- water_quality[order(water_quality$SampleDate),]
+head(water_quality)
+```
+
+```{r count analyte}
+count_analyte <- count(water_quality, AnalyteName, sort = TRUE)
+head(count_analyte, 10)
+```
+
+```{r pH data}
+## pH data
+ph <- water_quality %>%
+  filter(AnalyteName == "pH") %>%
+  filter(Result > 1 & Result < 14) %>%  # Filter out abnormal data
+  na.omit() %>%
+  st_as_sf(coords = c("Longitude", "Latitude")) %>%
+  st_set_crs(st_crs(counties))
+
+# Take the average across each county
+counties_ph <- counties %>%
+  st_join(ph) %>%
+  group_by(COUNTYFP) %>%
+  summarise(mn_ph = mean(Result, na.rm = T))
+
+ggplot(counties_ph) +
+  geom_sf(data = counties) +
+  geom_sf(aes(fill = mn_ph)) +
+  scale_fill_gradient2(low = "firebrick", mid = "white", high = "darkblue", midpoint = 7.6) +
+  labs(fill = "Average pH") +
+  theme_minimal()
+```
+
+```{r fire ph}
+# Join fire data and pH data by county code
+fire_ph <- counties_ph %>% 
+  as.data.frame() %>%
+  inner_join(as.data.frame(counties_fire), by = "COUNTYFP") %>%
+  na.omit() %>%
+  select(COUNTYFP, mn_ph, sum_acres)
+
+# Conduct the Pearson correlation test between fire frequency and pH
+cor_test_ph <- cor.test(fire_ph$sum_acres, fire_ph$mn_ph, method = "pearson")
+
+ggplot(fire_ph, aes(x = sum_acres, y = mn_ph)) +
+  geom_point() +  
+  geom_smooth(method = "lm", se = TRUE, color = "darkblue") +
+  geom_text(x = 0.13, y = 7.2,
+            label = paste("r = ", round(cor_test_ph$estimate, 3))) +
+  geom_text(x = 0.13, y = 7.1,
+            label = paste("p = ", sprintf("%.2e", cor_test_ph$p.value))) +
+  labs(x = "Sum of acres burned / acres of the county",
+       y = "Average pH") +
+  theme_bw()
+```
+
+```{r Enterococcus data}
+## Enterococcus data
+enterococcus <- water_quality %>%
+  filter(AnalyteName == "Enterococcus") %>%
+  na.omit() %>%
+  st_as_sf(coords = c("Longitude", "Latitude")) %>%
+  st_set_crs(st_crs(counties))
+
+# Take the average across each county
+counties_enterococcus <- counties %>%
+  st_join(enterococcus) %>%
+  group_by(COUNTYFP) %>%
+  summarise(mn_enterococcus = mean(Result, na.rm = T))
+
+ggplot(counties_enterococcus) +
+  geom_sf(data = counties) +
+  geom_sf(aes(fill = mn_enterococcus)) +
+  scale_fill_gradient(low = "white", high = "brown", limits = c(0, 1000)) +
+  labs(fill = "Average Enterococcus density") +
+  theme_minimal()
+```
+
+```{r fire Enteroccocus}
+# Join fire data and Enterococcus data by county code
+fire_enterococcus <- counties_enterococcus %>% 
+  as.data.frame() %>%
+  inner_join(as.data.frame(counties_fire), by = "COUNTYFP") %>%
+  na.omit() %>%
+  select(COUNTYFP, mn_enterococcus, sum_acres)
+
+# Filter out outliers
+fire_enterococcus_f <- fire_enterococcus[fire_enterococcus$mn_enterococcus < 2000, ]
+
+# Conduct the Pearson correlation test between fire frequency and Enteerococcus
+cor_test_enterococcus_f <- cor.test(fire_enterococcus_f$sum_acres,
+                                    fire_enterococcus_f$mn_enterococcus, method = "pearson")
+
+ggplot(fire_enterococcus_f, aes(x = sum_acres, y = mn_enterococcus / 1000)) +
+  geom_point() +  
+  geom_smooth(method = "lm", se = TRUE, color = "brown") +
+  geom_text(x = 0.18, y = -0.2,
+            label = paste("r = ", round(cor_test_enterococcus_f$estimate, 3))) +
+  geom_text(x = 0.18, y = -0.3,
+            label = paste("p = ", sprintf("%.2e", cor_test_enterococcus$p.value))) +
+  labs(x = "Sum of acres burned / acres of the county",
+       y = "Average Enterococcus density") +
+  theme_bw()
+```
+
+```{r Selenium data}
+## Selenium data
+selenium <- water_quality %>%
+  filter(AnalyteName == "Selenium") %>%
+  na.omit() %>%
+  st_as_sf(coords = c("Longitude", "Latitude")) %>%
+  st_set_crs(st_crs(counties))
+
+# Take the average across county
+counties_selenium <- counties %>%
+  st_join(selenium) %>%
+  group_by(COUNTYFP) %>%
+  summarise(mn_selenium = mean(Result, na.rm = T))
+
+ggplot(counties_selenium) +
+  geom_sf(data = counties) +
+  geom_sf(aes(fill = mn_selenium)) +
+  scale_fill_gradient(low = "white", high = "gold3") +
+  labs(fill = "Average Selenium concentration (ug / L)") +
+  theme_minimal()
+```
+
+```{r fire Selenium}
+# Join fire data and Selenium data by county code
+fire_selenium <- counties_selenium %>% 
+  as.data.frame() %>%
+  inner_join(as.data.frame(counties_fire), by = "COUNTYFP") %>%
+  na.omit() %>%
+  select(COUNTYFP, mn_selenium, sum_acres)
+
+# Conduct the Pearson correlation test between fire frequency and Selenium
+cor_test_selenium <- cor.test(fire_selenium$sum_acres, fire_selenium$mn_selenium, method = "pearson")
+
+ggplot(fire_selenium, aes(x = sum_acres, y = mn_selenium)) +
+  geom_point() +  
+  geom_smooth(method = "lm", se = TRUE, color = "gold3") +
+  geom_text(x = 0.37, y = 3.2,
+            label = paste("r = ", round(cor_test_selenium$estimate, 3))) +
+  geom_text(x = 0.37, y = 3,
+            label = paste("p = ", sprintf("%.2e", cor_test_selenium$p.value))) +
+  labs(x = "Sum of acres burned / acres of the county",
+       y = "Average Selenium concentration (ug / L)") +
+  theme_bw()
+```
+
+```{r Phosphorus data}
+## Phosphorus data
+phosphorus <- water_quality %>%
+  filter(AnalyteName == "Phosphorus as P") %>%
+  na.omit() %>%
+  st_as_sf(coords = c("Longitude", "Latitude")) %>%
+  st_set_crs(st_crs(counties))
+
+# Take the average across county
+counties_phosphorus <- counties %>%
+  st_join(phosphorus) %>%
+  group_by(COUNTYFP) %>%
+  summarise(mn_phosphorus = mean(Result, na.rm = T))
+
+ggplot(counties_phosphorus) +
+  geom_sf(data = counties) +
+  geom_sf(aes(fill = mn_phosphorus)) +
+  scale_fill_gradient(low = "white", high = "purple4", limit = c(0,1)) +
+  labs(fill = "Average Phosphorus concentration (mg/L)") +
+  theme_minimal()
+```
+
+```{r fire Phosphorus}
+# Join fire data and Phosphorus data by county code
+fire_phosphorus <- counties_phosphorus %>% 
+  as.data.frame() %>%
+  inner_join(as.data.frame(counties_fire), by = "COUNTYFP") %>%
+  na.omit() %>%
+  select(COUNTYFP, mn_phosphorus, sum_acres)
+
+# Filter out outliers
+fire_phosphorus_f <- fire_phosphorus[fire_phosphorus$mn_phosphorus < 2, ]
+
+# Conduct the Pearson correlation test between fire frequency and Selenium
+cor_test_phosphorus_f <- cor.test(fire_phosphorus_f$sum_acres, fire_phosphorus_f$mn_phosphorus, method = "pearson")
+
+ggplot(fire_phosphorus_f, aes(x = sum_acres, y = mn_phosphorus)) +
+  geom_point() +  
+  geom_smooth(method = "lm", se = TRUE, color = "purple4") +
+  geom_text(x = 1.1, y = 1.1,
+            label = paste("r = ", round(cor_test_phosphorus_f$estimate, 3))) +
+  geom_text(x = 1.1, y = 1,
+            label = paste("p = ", sprintf("%.2e", cor_test_phosphorus_f$p.value))) +
+  labs(x = "Sum of acres burned / acres of the county",
+       y = "Average Phosphorus a concentration (mg/L)") +
+  theme_bw()
+```
+
+```{r Cholorphyll data}
+## Chlorophyll data
+chlorophyll <- water_quality %>%
+  filter(AnalyteName == "Chlorophyll a") %>%
+  na.omit() %>%
+  st_as_sf(coords = c("Longitude", "Latitude")) %>%
+  st_set_crs(st_crs(counties))
+
+# Take the average across county
+counties_chlorophyll <- counties %>%
+  st_join(chlorophyll) %>%
+  group_by(COUNTYFP) %>%
+  summarise(mn_chlorophyll = mean(Result, na.rm = T))
+
+ggplot(counties_chlorophyll) +
+  geom_sf(data = counties) +
+  geom_sf(aes(fill = mn_chlorophyll)) +
+  scale_fill_gradient(low = "white", high = "darkgreen", limits = c(0, 100)) +
+  labs(fill = "Average Chlorophyll a concentration (ug/L)") +
+  theme_minimal()
+```
+
+```{r fire Chlorophyll}
+# Join fire data and Chlorophyll data by county code
+fire_chlorophyll <- counties_chlorophyll %>% 
+  as.data.frame() %>%
+  inner_join(as.data.frame(counties_fire), by = "COUNTYFP") %>%
+  na.omit() %>%
+  select(COUNTYFP, mn_chlorophyll, sum_acres)
+
+# Conduct the Pearson correlation test between fire frequency and Cholorophyll
+cor_test_chlorophyll <- cor.test(fire_chlorophyll$sum_acres, fire_chlorophyll$mn_chlorophyll, method = "pearson")
+
+ggplot(fire_chlorophyll, aes(x = sum_acres, y = mn_chlorophyll)) +
+  geom_point() +  
+  geom_smooth(method = "lm", se = TRUE, color = "darkgreen") +
+  geom_text(x = 0.13, y = 7.2,
+            label = paste("r = ", round(cor_test_chlorophyll$estimate, 3))) +
+  geom_text(x = 0.13, y = 7.1,
+            label = paste("p = ", sprintf("%.2e", cor_test_chlorophyll$p.value))) +
+  labs(x = "Sum of acres burned / acres of the county",
+       y = "Average Chlorophyll a concentration (ug/L)") +
+  theme_bw()
+```
+
+```{r boxplot summary}
+# Create a dataframe for the summary
+cor_test <- 
+  data.frame(metric = c("pH", "Enterococcus", "Selenium", "Chlorophyll a", "Phosphorus"),
+             estimate = c(cor_test_ph$estimate, 
+                        cor_test_enterococcus_f$estimate,
+                        cor_test_selenium$estimate,
+                        cor_test_chlorophyll$estimate,
+                        cor_test_phosphorus_f$estimate),
+             cintl = c(cor_test_ph$conf.int[1], 
+                        cor_test_enterococcus_f$conf.int[1],
+                        cor_test_selenium$conf.int[1],
+                        cor_test_chlorophyll$conf.int[1],
+                        cor_test_phosphorus_f$conf.int[1]),
+             cinth = c(cor_test_ph$conf.int[2], 
+                        cor_test_enterococcus_f$conf.int[2],
+                        cor_test_selenium$conf.int[2],
+                        cor_test_chlorophyll$conf.int[2],
+                        cor_test_phosphorus_f$conf.int[2]))
+
+ggplot(cor_test, aes(x = metric, y = estimate, fill = metric)) +
+  geom_col() +
+  scale_fill_manual(values = c(pH = "darkblue", 
+                               Enterococcus = "brown", 
+                               Selenium = "gold3", 
+                               `Chlorophyll a` = "darkgreen", 
+                               Phosphorus = "purple4")) +
+  labs(x = "Metric", y = "Pearson correlation") +
+  theme_bw() +
+  theme(legend.position = "none",
+        axis.text = element_text(size = 8))
+```
+
+### Fergurson fire
+```{r fergurson fire}
+fergurson <- water_quality %>% 
+  filter(as.POSIXct(SampleDate) >= as.POSIXct("2018-07-13")) %>%
+  filter(as.POSIXct(SampleDate) <= as.POSIXct("2019-01-31")) %>% # Filter out data around the fire
+  filter(AnalyteName %in% c("pH", "Enterococcus", "Selenium", "Phosphorus", "Cholorophyll")) %>%
+  filter(Latitude > 36 & Latitude < 39) %>%
+  filter(Longitude > -121 & Longitude < -118) %>% # Filter out location around the fire
+  mutate(coord = paste0("(", Latitude, ", ", Longitude, ")")) # Generate legend labels
+
+ggplot(fergurson, aes(x = SampleDate, y = Result, 
+                      group = coord, color = coord)) +
+  geom_point() + 
+  geom_line() +
+  labs(x = "Sample Date (2018 Jul - 2019 Jan)", 
+       y = "Selenium concentration (ug / L)", 
+       color = "Station coordinates") +
+  scale_color_brewer(palette = "Dark2") +
+  theme_bw()
+```
